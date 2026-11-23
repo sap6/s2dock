@@ -1,0 +1,23 @@
+# Console dumps and keys must never be committed.
+main
+main.npdm
+*.nso
+*.nca
+*.keys
+*.bin
+dumps/
+firmware/
+
+# Build output
+out/
+
+__pycache__/
+*.egg-info/
+.venv/
+.ruff_cache/
+.pytest_cache/
+build/
+dist/
+
+# Built by tools/build-sysmodule.sh
+runtime/sysmodule/build/
