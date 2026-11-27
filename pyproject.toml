@@ -5,17 +5,29 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "s2dock"
 dynamic = ["version"]
-description = "Tools for s2dock, letting a Switch use the Switch 2 dock"
+description = "PC checks for s2dock: use a Nintendo Switch with the Switch 2 dock"
 readme = "README.md"
 license = { text = "GPL-2.0-or-later" }
 requires-python = ">=3.11"
 dependencies = []
 
+[project.optional-dependencies]
+disasm = ["capstone>=5"]
+
 [project.scripts]
 s2dock = "s2dock.cli:main"
 
+[project.urls]
+Repository = "https://github.com/sap6/s2dock"
+Issues = "https://github.com/sap6/s2dock/issues"
+Changelog = "https://github.com/sap6/s2dock/blob/main/CHANGELOG.md"
+
 [tool.setuptools]
-packages = ["s2dock"]
+packages = ["s2dock", "s2dock._runtime"]
+package-dir = { "s2dock._runtime" = "runtime/resolver" }
+
+[tool.setuptools.package-data]
+"s2dock._runtime" = ["resolve.c", "resolve.h"]
 
 [tool.setuptools.dynamic]
 version = { attr = "s2dock.__version__" }

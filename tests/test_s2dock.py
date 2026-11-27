@@ -2,16 +2,23 @@
 import contextlib
 import hashlib
 import io
+import json
+import os
+import shutil
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from s2dock import __version__
+from s2dock import __version__, cli, resolver
 from s2dock.cli import main
 from s2dock.nso import HEADER_SIZE, LZ4Error, Nso, NsoError, decompress_lz4
 
-NOP = 0xD503201F
+from asm import NOP, synthetic_eth, synthetic_nv, synthetic_omm, synthetic_usb
+
 LZ4_PLAIN = (
     b"s2dock " * 9 + bytes(40) + bytes(range(32)) + b"abcabcabcabcabcabcabc" + b"\xff" * 300 + b"tail"
 )
@@ -115,19 +122,99 @@ class NsoTest(unittest.TestCase):
                 Nso.parse(bad)
 
 
-class CliInfoTest(unittest.TestCase):
-    def test_info_and_version(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "main"
-            path.write_bytes(build_nso(struct.pack("<I", NOP) * 16, b"ro", b"data"))
-            rc, out, err = _run_cli("info", str(path))
-            self.assertEqual((rc, err), (0, ""))
-            self.assertIn("sha256 ok", out)
+class CliAndPackageTest(unittest.TestCase):
+    def setUp(self):
+        if not resolver.find_compiler():
+            self.skipTest("no C compiler")
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.text, _ = synthetic_nv()
+        (self.dir / "main").write_bytes(build_nso(self.text, b"ro", b"data"))
+
+    def test_commands_and_refusal(self):
+        rc1, out1, _ = _run_cli("check", str(self.dir / "main"), "--disasm", "1")
+        rc2, out2, _ = _run_cli("info", str(self.dir / "main"))
+        self.assertEqual((rc1, rc2), (0, 0))
+        self.assertIn("sha256 ok", out2)
+        for change in resolver.resolve_text(self.text, "nvservices"):
+            self.assertIn(f"{change.offset:08x}  {change.before.hex(' ')} -> {change.after.hex(' ')}", out1)
+
+        unchecked = bytearray(build_nso(self.text, compress=False, check_hashes=False))
+        unchecked[HEADER_SIZE] ^= 1
+        (self.dir / "mismatch").write_bytes(unchecked)
+        rc_m, out_m, _ = _run_cli("info", str(self.dir / "mismatch"))
+        self.assertEqual(rc_m, 0)
+        self.assertIn("sha256 MISMATCH", out_m)
+
+        for mod_name, mod_bytes, snippet in (
+            ("omm", synthetic_omm()[0], "sleep byte at module offset 0x145c5"),
+            ("omm", synthetic_omm(clobber_x0=True)[0], "no byte: the setup's object register not found"),
+            ("eth", synthetic_eth()[0], "eth_query_retry_switch2_dock"),
+            ("usb", synthetic_usb(hub_shrink_wrap=True)[0], "left out: USB switches"),
+        ):
+            path = self.dir / f"{mod_name}.nso"
+            path.write_bytes(build_nso(mod_bytes))
+            rc, out, _ = _run_cli("check", str(path), "--disasm", "1")
+            self.assertEqual(rc, 0)
+            self.assertIn(snippet, out)
+
+        (self.dir / "broken").write_bytes(build_nso(synthetic_nv(equalisation=False)[0], b"ro", b"data"))
+        for args in (["--module", "nvservices"], []):
+            rc, _, err = _run_cli("check", str(self.dir / "broken"), *args)
+            self.assertEqual(rc, 1)
+            self.assertIn("DisplayPort training waits", err)
+
+        # Multiple NSO arguments report every file and return non-zero if any fails.
+        rc_multi, out_multi, err_multi = _run_cli("info", str(self.dir / "main"), str(self.dir / "eth.nso"))
+        self.assertEqual((rc_multi, err_multi), (0, ""))
+        self.assertEqual(out_multi.count("==> "), 2)
+        rc_mix, out_mix, err_mix = _run_cli("check", str(self.dir / "main"), str(self.dir / "broken"), str(self.dir / "eth.nso"))
+        self.assertEqual(rc_mix, 1)
+        self.assertIn("(nvservices): all sites found", out_mix)
+        self.assertIn("(eth): all sites found", out_mix)
+        self.assertIn("broken: ", err_mix)
+
+        shifted = bytearray(build_nso(self.text, compress=False))
+        struct.pack_into("<I", shifted, 0x14, 0x1000)
+        with self.assertRaisesRegex(resolver.ResolveError, "does not start at module offset 0"):
+            resolver.resolve_nso(Nso.parse(bytes(shifted)))
+        with self.assertRaisesRegex(resolver.ResolveError, "unknown target module"):
+            resolver.resolve_text(self.text, "unknown")
+
+        with mock.patch.dict(sys.modules, {"capstone": None}):
+            rc, no_cap, _ = _run_cli("check", str(self.dir / "main"), "--disasm", "0")
+            self.assertEqual(rc, 0)
+            self.assertEqual(no_cap.count("(install capstone for disassembly)"), 1)
+        if cli._disassembler() is not None:
+            rc, zero_out, _ = _run_cli("check", str(self.dir / "main"), "--disasm", "0")
+            self.assertEqual(rc, 0)
+            self.assertIn("before:", zero_out)
+            self.assertFalse(any(line.startswith("    ") for line in zero_out.splitlines()))
 
         ver_out = io.StringIO()
         with contextlib.redirect_stdout(ver_out), self.assertRaises(SystemExit) as ver_exit:
             main(["--version"])
         self.assertEqual((ver_exit.exception.code, ver_out.getvalue().strip()), (0, __version__))
+        for bad_disasm in ("-1", "abc"):
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf), self.assertRaises(SystemExit) as bad_arg:
+                main(["check", str(self.dir / "main"), "--disasm", bad_disasm])
+            self.assertEqual(bad_arg.exception.code, 2)
+            self.assertIn("non-negative integer", err_buf.getvalue())
+
+    def test_standalone_package_outside_checkout(self):
+        repo = Path(__file__).resolve().parent.parent
+        pkg_root = self.dir / "isolated_site"
+        shutil.copytree(repo / "s2dock", pkg_root / "s2dock")
+        shutil.copytree(repo / "runtime" / "resolver", pkg_root / "s2dock" / "_runtime")
+        env = {**os.environ, "PYTHONPATH": str(pkg_root), "XDG_CACHE_HOME": str(self.dir / "cache")}
+        run = subprocess.run(
+            [sys.executable, "-m", "s2dock", "check", str(self.dir / "main")],
+            check=False, cwd=self.dir, env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("(nvservices): all sites found", run.stdout)
 
 
 if __name__ == "__main__":
