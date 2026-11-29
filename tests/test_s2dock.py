@@ -217,5 +217,38 @@ class CliAndPackageTest(unittest.TestCase):
         self.assertIn("(nvservices): all sites found", run.stdout)
 
 
+class SysmoduleArtifactTest(unittest.TestCase):
+    def test_built_exefs_nsp_matches_npdm(self):
+        sysmod = Path(__file__).resolve().parent.parent / "runtime/sysmodule"
+        contents = sysmod / "out/atmosphere/contents/4200005332444F43"
+        nsp_path = contents / "exefs.nsp"
+        if not nsp_path.exists():
+            self.skipTest("sysmodule not built")
+        self.assertTrue((contents / "flags/boot2.flag").is_file())
+        toolbox = json.loads((contents / "toolbox.json").read_text())
+        self.assertEqual((toolbox["tid"], toolbox["requires_reboot"]), ("4200005332444F43", True))
+        pfs = nsp_path.read_bytes()
+        self.assertEqual(pfs[:4], b"PFS0")
+        count, str_size = struct.unpack_from("<II", pfs, 4)
+        str_base, data_base = 0x10 + count * 0x18, 0x10 + count * 0x18 + str_size
+        files = {}
+        for i in range(count):
+            off, size, name_off = struct.unpack_from("<QQI", pfs, 0x10 + i * 0x18)
+            name = pfs[str_base + name_off :].split(b"\0", 1)[0].decode()
+            files[name] = pfs[data_base + off : data_base + off + size]
+        self.assertEqual(sorted(files), ["main", "main.npdm"])
+        nso = Nso.parse(files["main"])
+        svcs = {(w >> 5) & 0xFFFF for (w,) in struct.iter_unpack("<I", nso.segments["text"].data)
+                if (w & 0xFFE0001F) == 0xD4000001}
+        cfg = json.loads((sysmod / "s2dock.json").read_text())
+        allowed = {int(v, 16) for c in cfg["kernel_capabilities"] if c["type"] == "syscalls"
+                   for v in c["value"].values()}
+        self.assertFalse(svcs - allowed, svcs - allowed)
+        npdm = files["main.npdm"]
+        aci0 = struct.unpack_from("<I", npdm, 0x70)[0]
+        self.assertEqual(npdm[:4], b"META")
+        self.assertEqual(struct.unpack_from("<Q", npdm, aci0 + 0x10)[0], 0x4200005332444F43)
+
+
 if __name__ == "__main__":
     unittest.main()
