@@ -3,9 +3,9 @@
  * omm system modules.
  *
  * Shared by the boot sysmodule and `s2dock check`. Plain C99, no allocation
- * or I/O, little-endian host. s2dock_resolve is not reentrant (it keeps the
- * text of *error in a static buffer); the other three resolvers are stateless
- * and reentrant.
+ * or I/O, little-endian host. s2dock_resolve is not reentrant (it keeps a
+ * branch-target index and the text of *error in static buffers); the other
+ * three resolvers are stateless and reentrant.
  */
 #ifndef S2DOCK_RESOLVE_H
 #define S2DOCK_RESOLVE_H

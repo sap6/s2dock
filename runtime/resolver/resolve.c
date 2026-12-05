@@ -74,6 +74,7 @@ enum { EQ = 0, NE = 1, HS = 2, LO = 3, HI = 8 };
 struct text {
     const uint32_t *w;
     size_t n;
+    const uint8_t *targets; /* bit i: a direct branch goes to word i (index_targets), or NULL */
 };
 
 /* Module byte offset of word i (.text starts at offset 0), and its inverse (`index_of` rejects zero words). */
@@ -289,20 +290,110 @@ static uint32_t enc_csel(unsigned d, unsigned n, unsigned m, unsigned c) { retur
 /* True when `[first, end)` contains no PC-relative instruction (`adr`, `adrp`, literal `ldr`). */
 static int movable(const uint32_t *w, size_t first, size_t end) { while (first < end && !is_pc_relative(w[first])) first++; return first == end; }
 
-/* Is a word of `[first, first + count)` the target of a direct branch outside `[own, own + own_n)`? */
-static int branched_into_except(const struct text *t, size_t first, size_t count, size_t own, size_t own_n)
+/* Direct-branch target bitmap for `.text` up to 1 MiB (2 bits/word: bit 0 >=1
+ * branch, bit 1 >=2 branches), avoiding full-module scans in `branched_into_except`. */
+static uint8_t target_index[(1u << 20) / 4 / 4];
+
+static unsigned target_bits(const uint8_t *index, size_t i) { return (index[i / 4] >> (i % 4 * 2)) & 3u; }
+
+static void mark_target(size_t k)
 {
-    size_t target;
-    for (size_t i = 0; i < t->n; i++)
-        if ((i < own || i >= own + own_n) && direct_word(t->w[i], i, t->n, &target) && target - first < count)
-            return 1;
-    return 0;
+    unsigned b = 1u << (k % 4 * 2);
+    uint8_t v = target_index[k / 4];
+    target_index[k / 4] = (uint8_t)(v | ((v & b) << 1) | b);
 }
 
+static void index_targets(struct text *t)
+{
+    const uint32_t *w = t->w;
+    size_t n = t->n, base = 0, k;
+    uint8_t pos[65];
+
+    if (n > 4 * sizeof target_index)
+        return;
+    for (k = 0; k < (n + 3) / 4; k++)
+        target_index[k] = 0;
+    for (; base + 64 <= n; base += 64) {
+        size_t m = 0;
+        for (uint32_t j = 0; j < 64; j++) {
+            pos[m] = (uint8_t)j;
+            m += (size_t)is_direct_branch(w[base + j]);
+        }
+        for (size_t p = 0; p < m; p++) {
+            size_t i = base + pos[p];
+            int64_t d = (int64_t)i + branch_disp(w[i]);
+            if (d >= 0 && (size_t)d < n)
+                mark_target((size_t)d);
+        }
+    }
+    for (size_t i = base; i < n; i++)
+        if (direct_word(w[i], i, n, &k))
+            mark_target(k);
+    t->targets = target_index;
+}
+
+/* Single-pass scan for direct branches into `[f1, f1+n1)` (outside `[o1, o1+on1)`)
+ * or `[f2, f2+n2)` (outside `[o2, o2+on2)`). Fixed 64-word branchless chunks
+ * auto-vectorise (NEON/SSE) and only enter the exact check on rare candidate hits. */
 static int branched_into_pair(const struct text *t, size_t f1, size_t n1, size_t o1, size_t on1,
                               size_t f2, size_t n2, size_t o2, size_t on2)
 {
-    return branched_into_except(t, f1, n1, o1, on1) || branched_into_except(t, f2, n2, o2, on2);
+    const uint32_t *w = t->w;
+    size_t n = t->n, base = 0;
+    uint32_t uf1 = (uint32_t)f1, un1 = (uint32_t)n1, uf2 = (uint32_t)f2, un2 = (uint32_t)n2;
+
+    for (; n < (1u << 29) && base + 64 <= n; base += 64) {
+        uint32_t hit = 0;
+        for (uint32_t j = 0; j < 64; j++) {
+            uint32_t x = w[base + j], s5 = x >> 5;
+            uint32_t d26 = ((x & 0x3FFFFFFu) ^ (1u << 25)) - (1u << 25);
+            uint32_t d19 = ((s5 & 0x7FFFFu) ^ (1u << 18)) - (1u << 18);
+            uint32_t d14 = ((s5 & 0x3FFFu) ^ (1u << 13)) - (1u << 13);
+            uint32_t d = (x & 0x02000000u) ? d14 : d19;
+            uint32_t k = (uint32_t)base + j + ((x & 0x60000000u) ? d : d26);
+            hit |= (uint32_t)((k - uf1) < un1) | (uint32_t)((k - uf2) < un2);
+        }
+        if (hit) {
+            for (size_t i = base; i < base + 64; i++) {
+                size_t k;
+                if (direct_word(w[i], i, n, &k)
+                    && ((k - f1 < n1 && (i < o1 || i >= o1 + on1))
+                        || (k - f2 < n2 && (i < o2 || i >= o2 + on2))))
+                    return 1;
+            }
+        }
+    }
+    for (size_t i = base; i < n; i++) {
+        size_t k;
+        if (direct_word(w[i], i, n, &k)
+            && ((k - f1 < n1 && (i < o1 || i >= o1 + on1))
+                || (k - f2 < n2 && (i < o2 || i >= o2 + on2))))
+            return 1;
+    }
+    return 0;
+}
+
+/* Is a word of `[first, first + count)` the target of a direct branch outside `[own, own + own_n)`? */
+static int branched_into_except(const struct text *t, size_t first, size_t count, size_t own, size_t own_n)
+{
+    size_t end = first + count, k = first, target;
+    if (t->targets && end <= t->n && own + own_n <= t->n) {
+        for (; k < end; k++) {
+            unsigned tb = target_bits(t->targets, k);
+            size_t mine = 0;
+            if (!tb)
+                continue;
+            for (size_t i = own; i < own + own_n; i++)
+                mine += direct_word(t->w[i], i, t->n, &target) && target == k;
+            if (mine == 0 || (mine == 1 && (tb & 2u)))
+                return 1;
+            if (mine > 1)
+                break;
+        }
+        if (k == end)
+            return 0;
+    }
+    return branched_into_pair(t, first, count, own, own_n, 0, 0, 0, 0);
 }
 
 static int branched_into(const struct text *t, size_t first, size_t count) { return branched_into_except(t, first, count, 0, 0); }
@@ -1520,7 +1611,7 @@ static void leave_out(struct s2dock_change *out, size_t first, size_t count, con
 int s2dock_resolve(const uint32_t *words, size_t count, struct s2dock_change out[S2DOCK_CHANGES],
                    const char **error)
 {
-    struct text t = {words, count};
+    struct text t = {words, count, NULL};
     unsigned pid_offset = 0, state_offset = 0;
     uint64_t vdm_fn = 0, dp_enter_fn = 0, send_cmd_fn = 0, write_fn = 0;
     uint64_t pin_copy_at = 0, pin_copy_end = 0, wake_copy_at = 0, wake_copy_end = 0;
@@ -1529,6 +1620,7 @@ int s2dock_resolve(const uint32_t *words, size_t count, struct s2dock_change out
 
     clear_changes(out, S2DOCK_CHANGES);
     left_out[0] = 0;
+    index_targets(&t);
 
     if ((problem = identity(&t, &out[0])) == NULL
         && (problem = status(&t, &out[STATUS_SLOT], &pid_offset, &state_offset)) == NULL
@@ -1764,7 +1856,7 @@ static const char *eth_query_interfaces(const struct text *t, struct s2dock_chan
 int s2dock_resolve_eth(const uint32_t *words, size_t count, struct s2dock_change out[S2DOCK_ETH_CHANGES],
                        const char **error)
 {
-    struct text t = {words, count};
+    struct text t = {words, count, NULL};
     const char *problem;
 
     clear_changes(out, S2DOCK_ETH_CHANGES);
@@ -1880,7 +1972,7 @@ static size_t omm_tv_store(const struct text *t, const struct omm_site *o, unsig
 int s2dock_resolve_omm(const uint32_t *words, size_t count, struct s2dock_change out[S2DOCK_OMM_CHANGES],
                        uint64_t flag_offsets[2], const char **error)
 {
-    struct text t = {words, count};
+    struct text t = {words, count, NULL};
     struct omm_site o = {0};
     unsigned g = 0;
     size_t tv;
@@ -1922,7 +2014,7 @@ int s2dock_resolve_nv(const uint32_t *words, size_t count, struct s2dock_change 
 {
     static const struct { const char *name; uint32_t default_ns; } wait[S2DOCK_NV_CHANGES] = {
         {"dp_clock_recovery_wait_mask", 200000u}, {"dp_equalisation_wait_mask", 500000u}};
-    struct text t = {words, count};
+    struct text t = {words, count, NULL};
     const uint32_t *w = words;
     size_t at[S2DOCK_NV_CHANGES] = {0}, hits[S2DOCK_NV_CHANGES] = {0};
     const char *problem = NULL;

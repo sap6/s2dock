@@ -11,9 +11,11 @@ include $(DEVKITPRO)/libnx/switch_rules
 
 TID      := 4200005332444F43
 ARCH     := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
-CFLAGS   := -std=gnu11 -Os -g -Wall -Wextra -Wshadow -Wundef -Werror -ffunction-sections $(ARCH) -D__SWITCH__ \
-            -I../resolver -isystem $(LIBNX)/include
-LDFLAGS  := -specs=$(LIBNX)/switch.specs -Os -g $(ARCH) -Wl,--gc-sections
+CFLAGS   := -std=gnu11 -O2 -fvect-cost-model=cheap -fno-asynchronous-unwind-tables -fno-unwind-tables \
+            -frandom-seed=s2dock -g -Wall -Wextra -Wshadow -Wundef -Werror -ffunction-sections -fdata-sections -flto \
+            $(ARCH) -D__SWITCH__ -I../resolver -isystem $(LIBNX)/include
+LDFLAGS  := -specs=$(LIBNX)/switch.specs -O2 -fvect-cost-model=cheap -fno-asynchronous-unwind-tables -fno-unwind-tables \
+            -frandom-seed=s2dock -flto -g $(ARCH) -Wl,--gc-sections
 SOURCES  := main.c ../resolver/resolve.c
 CONTENTS := out/atmosphere/contents/$(TID)
 
