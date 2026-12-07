@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - if: matrix.python == '3.11'
+        run: python -m unittest discover -s tests -v
+      - run: python -m pip install capstone lz4
+      - run: python -m unittest discover -s tests -v
+      - if: matrix.python == '3.11'
+        run: |
+          python -m pip install --no-deps .
+          s2dock --version
+      - if: matrix.python == '3.12'
+        env:
+          S2DOCK_SANITIZE: "1"
+        run: python -m unittest discover -s tests -v
+      - if: matrix.python == '3.13'
+        env:
+          CC: clang
+          S2DOCK_SANITIZE: "1"
+        run: python -m unittest discover -s tests -v
+
+  sysmodule:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: tools/build-sysmodule.sh
+
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: python tools/render-diagrams.py --check
+      - run: shellcheck tools/*.sh
+      - name: Check documentation links and anchors
+        run: |
+          python - <<'PY'
+          import re
+          from pathlib import Path
+
+          readme = Path("README.md").read_text(encoding="utf-8")
+          for m in re.finditer(r'(?:srcset|src)="([^"]+)"', readme):
+              assert Path(m.group(1)).is_file(), f"missing image: {m.group(1)}"
+          for m in re.finditer(r"\[[^\]]+\]\(([^)#]+)\)", readme):
+              url = m.group(1)
+              if not url.startswith(("http://", "https://")):
+                  assert Path(url).is_file(), f"missing link: {url}"
+
+          doc = Path("docs/internals.md").read_text(encoding="utf-8")
+
+          def slug(heading: str) -> str:
+              return re.sub(r" ", "-", re.sub(r"[^a-z0-9 -]", "", re.sub(r"[`']", "", heading.strip().lower())))
+
+          headings = {slug(m.group(1)) for m in re.finditer(r"^#{1,6}\s+(.+)$", doc, re.MULTILINE)}
+          for m in re.finditer(r"\[[^\]]+\]\(([^)]+)\)", doc):
+              target = m.group(1)
+              if target.startswith("#"):
+                  assert target[1:] in headings, f"broken anchor: {target}"
+              elif not target.startswith(("http://", "https://")):
+                  assert (Path("docs") / target).is_file(), f"missing link: {target}"
+          print("documentation links and anchors OK")
+          PY
